@@ -94,6 +94,12 @@ def _title(hwnd) -> str:
     return buf.value
 
 
+def _pid(hwnd) -> int:
+    pid = wt.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return pid.value
+
+
 def _exe(hwnd) -> str:
     pid = wt.DWORD()
     user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
@@ -743,6 +749,14 @@ class Session:
             return False
         return self.on_topic(title) or root not in self.pre_windows
 
+    def is_study_popup(self, fg, root) -> bool:
+        """A popup of the study window: owned by it (dialogs), or a title-less window of the same
+        browser process (right click → translate, context menus). A real browser window has a title,
+        so YouTube in another Opera window is still an escape."""
+        if user32.GetAncestor(fg, 3) in (self.study,):  # GA_ROOTOWNER
+            return True
+        return bool(root) and not _title(root).strip() and _pid(root) == _pid(self.study)
+
     # ---------- loop
     def locked(self) -> bool:
         now = time.time()
@@ -775,11 +789,13 @@ class Session:
 
     def check_idle(self, now: float) -> bool:
         """True while the user is away. Away time is added to the end, so it doesn't count as studying.
-        Near the end a shorter limit applies: otherwise leaving 4 minutes early would go unnoticed."""
+        When the time is up, 2 minutes without input already count, back from the last input: leaving
+        a few minutes early is caught at the end, without a short limit while the user is still studying
+        (writing in a notebook, reading)."""
         idle = idle_seconds()
         last_input = now - idle
         if self.idle_since is None:
-            limit = min(self.idle_limit, 120) if now >= self.end - self.idle_limit else self.idle_limit
+            limit = min(self.idle_limit, 120) if now >= self.end else self.idle_limit
             if idle < limit:
                 return False
             self.idle_since = max(last_input, self.grace_until, self.snooze_until)
@@ -808,6 +824,9 @@ class Session:
         fg = user32.GetForegroundWindow()
         me = int(self.root.wm_frame(), 16)
         root = user32.GetAncestor(fg, 2) if fg else None
+        if fg and root not in (self.study, me) and self.is_study_popup(fg, root):
+            self.away_root = None  # translate bubble, context menu, file dialog of the study window
+            return
         if root not in (self.study, me) and self.is_helper(root):
             self.away_root = None  # IDE, Mathway, course player — also studying
             return
