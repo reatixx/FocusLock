@@ -4,6 +4,7 @@
  "+{0} min. Session ends at {1}.": "+{0} мин. Сессия закончится в {1}.",
  "All {0} sent! That's what I'm talking about. You're free 💪": "Все {0} отправлены! Вот это я понимаю. Свободен 💪",
  "Back to studying (attempt #{0}). Need to leave? Write the reason.": "Вернул на учёбу (попытка №{0}). Нужно выйти — напиши причину.",
+ "Can't cover «{0}» — it probably runs as administrator. Close or minimise it yourself.": "Не могу перекрыть «{0}» — похоже, оно запущено от администратора. Сверни или закрой его сам.",
  "Can't reach myself right now (Claude failed to start). If you really need to leave, use the stop phrase «{0}».": "Не могу сейчас достучаться до себя (ошибка запуска Claude). Если правда надо выйти — стоп-фраза «{0}».",
  "Claude is thinking…": "Claude думает…",
  "Close": "Закрыть",
@@ -54,5 +55,10 @@
  "🪪 Profile ▸": "🪪 Анкета ▸",
  "🪪 Profile ▾ (click a field to copy)": "🪪 Анкета ▾ (клик по полю — копировать)",
  "«{0}» has finished — now it's this session's turn.": "«{0}» закончилась — теперь очередь этой сессии.",
- "Can't extend: «{0}» has already started. Finish it first.": "Продлить не получится: уже началась «{0}». Сначала закончи её."
+ "Can't extend: «{0}» has already started. Finish it first.": "Продлить не получится: уже началась «{0}». Сначала закончи её.",
+ "Today's plan:": "План на сегодня:",
+ "paused: you're away from the PC": "пауза: тебя нет за ПК",
+ "You're here? No mouse or keyboard for {0} min — the timer is paused. Move the mouse to continue.": "Ты здесь? {0} мин без мыши и клавиатуры — таймер на паузе. Подвигай мышью, чтобы продолжить.",
+ "Welcome back. {0} min away aren't counted — the session now ends at {1}.": "С возвращением. {0} мин отсутствия не засчитаны — сессия теперь закончится в {1}.",
+ " Away from the PC: {0} min (not counted).": " Не за ПК: {0} мин (не засчитано)."
 }

@@ -11,6 +11,7 @@ The stop phrase from config.json releases immediately, without Claude (emergency
   python  focus.py run math --minutes 1       quick test
   python  focus.py ask "text"               test Claude's answer without locking
   python  focus.py postpone vass 20:30       move a slot for today only
+  python  focus.py skip java                 cancel a slot for today only
 """
 from __future__ import annotations
 
@@ -66,6 +67,18 @@ user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
 kernel32.OpenProcess.restype = wt.HANDLE
 kernel32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
 kernel32.CloseHandle.argtypes = [wt.HANDLE]
+
+
+class _LastInput(ctypes.Structure):
+    _fields_ = [("cbSize", wt.UINT), ("dwTime", wt.DWORD)]
+
+
+def idle_seconds() -> float:
+    """Seconds since the last keyboard or mouse input anywhere in Windows."""
+    info = _LastInput(ctypes.sizeof(_LastInput), 0)
+    if not user32.GetLastInputInfo(ctypes.byref(info)):
+        return 0.0
+    return ((kernel32.GetTickCount() - info.dwTime) & 0xFFFFFFFF) / 1000.0
 
 
 def log(msg: str) -> None:
@@ -419,12 +432,26 @@ SHELL_EXES = {"startmenuexperiencehost.exe", "searchhost.exe", "searchapp.exe", 
 BG, FG, ACC, DIM ="#16161d", "#e8e8ef", "#ff4f8b", "#8a8a99"
 
 
+def today_plan(s: dict) -> dict:
+    """The slot's task for today from its optional day-by-day plan file:
+    {"YYYY-MM-DD": {"title": ..., "minutes": ..., "task": ...}}."""
+    if not s.get("plan"):
+        return {}
+    try:
+        plan = json.loads((ROOT / s["plan"]).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        log(f"plan {s['plan']}: {e}")
+        return {}
+    return plan.get(time.strftime("%Y-%m-%d"), {})
+
+
 class Session:
     def __init__(self, slot: str, minutes: int | None = None, lock: SessionLock | None = None,
                  waited_for: str = ""):
         s = CONFIG["slots"][slot]
         self.lock = lock or SessionLock()
-        self.slot, self.title = slot, s["title"]
+        self.plan = today_plan(s)
+        self.slot, self.title = slot, self.plan.get("title") or s["title"]
         self.jobs = []
         if s.get("jobhunter"):
             limit = s.get("jobhunter_limit", 5)
@@ -442,7 +469,7 @@ class Session:
         self.pre_windows: set = set()
         self.logged_titles: set = set()
         self.delayed = False
-        self.total = minutes or s["minutes"]
+        self.total = minutes or self.plan.get("minutes") or s["minutes"]
         self.started = time.time()
         self.grace_until = self.started + (CONFIG.get("grace_seconds", 60) if not minutes or minutes > 2 else 5)
         self.end = self.grace_until + self.total * 60
@@ -453,7 +480,14 @@ class Session:
         self.outcome = ""
         self.study = None
         self.last_offtab_note = 0.0
+        self.away_root = None  # window that took focus away: one escape per leaving, not per tick
+        self.away_since = 0.0
+        self.stuck_noted = False
         self.busy = False
+        # no mouse/keyboard for this long = the user is away: the timer pauses, away time isn't counted
+        self.idle_limit = s.get("idle_minutes", CONFIG.get("idle_minutes", 5)) * 60
+        self.idle_since: float | None = None   # when the user went away (last input), while paused
+        self.idle_total = 0.0
 
         self.root = tk.Tk()
         self.root.title("FocusLock")
@@ -471,6 +505,8 @@ class Session:
         self.say("Claude", tr("Starting «{1}» for {2} min in {0} s. Save your game, make some tea. Need more "
                               "time? Use the «Delay start» slider (once, before the start). To leave early, "
                               "write the reason here.", int(self.grace_until - time.time()), self.title, self.total))
+        if self.plan.get("task"):
+            self.say("Claude", tr("Today's plan:") + "\n" + self.plan["task"])
         self.tick()
 
     def _build(self):
@@ -725,6 +761,9 @@ class Session:
             elif now < self.snooze_until:
                 self.timer.config(text=self.fmt(self.snooze_until - now))
                 self.status.config(text=tr("paused, will continue"))
+            elif self.check_idle(now):
+                self.timer.config(text=self.fmt(self.end - self.idle_since))
+                self.status.config(text=tr("paused: you're away from the PC"))
             elif now >= self.end:
                 self.finish(tr("completed in full"), tr("Done! {0} minutes of «{1}» behind you. Proud of you 💪", self.total, self.title))
             else:
@@ -733,6 +772,32 @@ class Session:
             if self.locked():
                 self.guard(now)
         self.root.after(1000, self.tick)
+
+    def check_idle(self, now: float) -> bool:
+        """True while the user is away. Away time is added to the end, so it doesn't count as studying.
+        Near the end a shorter limit applies: otherwise leaving 4 minutes early would go unnoticed."""
+        idle = idle_seconds()
+        last_input = now - idle
+        if self.idle_since is None:
+            limit = min(self.idle_limit, 120) if now >= self.end - self.idle_limit else self.idle_limit
+            if idle < limit:
+                return False
+            self.idle_since = max(last_input, self.grace_until, self.snooze_until)
+            log(f"{self.slot} away: no input for {int(idle // 60)} min")
+            self.say("sys", tr("You're here? No mouse or keyboard for {0} min — the timer is paused. "
+                               "Move the mouse to continue.", int(idle // 60)))
+            self.root.lift()
+            return True
+        if last_input <= self.idle_since + 1:
+            return True
+        away = last_input - self.idle_since
+        self.end += away
+        self.idle_total += away
+        self.idle_since = None
+        log(f"{self.slot} back after {int(away // 60)} min away")
+        self.say("sys", tr("Welcome back. {0} min away aren't counted — the session now ends at {1}.",
+                           int(away // 60), time.strftime("%H:%M", time.localtime(self.end))))
+        return False
 
     def guard(self, now: float):
         if not self.study or not user32.IsWindow(self.study):
@@ -744,19 +809,31 @@ class Session:
         me = int(self.root.wm_frame(), 16)
         root = user32.GetAncestor(fg, 2) if fg else None
         if root not in (self.study, me) and self.is_helper(root):
-            pass  # IDE, Mathway, course player — also studying
+            self.away_root = None  # IDE, Mathway, course player — also studying
+            return
         elif fg not in (self.study, me) and root not in (self.study, me):
-            self.escapes += 1
+            # One escape per leaving, not per tick: if the same window is still in front a second later
+            # (e.g. it runs as administrator and Windows won't let us cover it), it is the same escape.
             t = f"{_exe(root) if root else '?'} | {_title(root)[:80] if root else ''}"
-            if t not in self.logged_titles:  # log exactly what was counted as an escape
-                self.logged_titles.add(t)
-                log(f"{self.slot} escape -> {t}")
+            if root != self.away_root:
+                self.away_root, self.away_since, self.stuck_noted = root, now, False
+                self.escapes += 1
+                if t not in self.logged_titles:  # log exactly what was counted as an escape
+                    self.logged_titles.add(t)
+                    log(f"{self.slot} escape -> {t}")
+                if self.escapes in (1, 5, 15) or self.escapes % 30 == 0:
+                    self.say("sys", tr("Back to studying (attempt #{0}). Need to leave? Write the reason.", self.escapes))
+            elif now - self.away_since >= 5 and not self.stuck_noted:
+                self.stuck_noted = True
+                log(f"{self.slot} cannot cover {t} (probably runs as administrator)")
+                self.say("sys", tr("Can't cover «{0}» — it probably runs as administrator. Close or minimise it yourself.",
+                                   _title(root)[:40] if root else "?"))
             self.place_study()
             force_foreground(self.study)
             self.root.lift()
-            if self.escapes in (1, 5, 15) or self.escapes % 30 == 0:
-                self.say("sys", tr("Back to studying (attempt #{0}). Need to leave? Write the reason.", self.escapes))
-        elif now - self.last_offtab_note > 90 and not self.on_topic(_title(self.study)):
+            return
+        self.away_root = None  # back on the study window (or a helper): the next leaving is a new escape
+        if now - self.last_offtab_note > 90 and not self.on_topic(_title(self.study)):
             self.last_offtab_note = now
             self.say("sys", tr("Looks like the wrong tab is open: «{0}». Go back to «{1}».", _title(self.study)[:60], self.title))
 
@@ -861,7 +938,8 @@ class Session:
         self.root.attributes("-topmost", False)
         self.root.protocol("WM_DELETE_WINDOW", self.root.destroy)
         line = (tr("Focus session «{0}» {1}: {2}; planned {3} min, switch attempts: {4}.", self.title, time.strftime('%Y-%m-%d %H:%M'), outcome, self.total, self.escapes)
-                + (tr(" Applications sent: {0} of {1}.", self.sent, len(self.jobs)) if self.jobs else ""))
+                + (tr(" Applications sent: {0} of {1}.", self.sent, len(self.jobs)) if self.jobs else "")
+                + (tr(" Away from the PC: {0} min (not counted).", int(self.idle_total // 60)) if self.idle_total >= 60 else ""))
         log(line)
         remember(line)
 
@@ -875,22 +953,35 @@ class Session:
 POSTPONE = ROOT / "postpone.json"
 
 
-def wait_postponed(slot: str) -> None:
-    """One-off move for today: postpone.json {"YYYY-MM-DD": {"slot": "HH:MM"}}.
-    The scheduled task starts at the usual time and the session waits until the new time."""
+def postponed_target(slot: str, day: str) -> tuple[float, str] | None:
     try:
         data = json.loads(POSTPONE.read_text(encoding="utf-8"))
     except Exception:
-        return
-    hhmm = data.get(time.strftime("%Y-%m-%d"), {}).get(slot)
+        return None
+    hhmm = data.get(day, {}).get(slot)
     if not hhmm:
-        return
+        return None
     h, mi = map(int, hhmm.split(":"))
-    t = time.localtime()
-    target = time.mktime((t.tm_year, t.tm_mon, t.tm_mday, h, mi, 0, 0, 0, -1))
-    if target > time.time():
-        log(tr("{0}: moved to {1}, waiting", slot, hhmm))
-        time.sleep(target - time.time())
+    y, mo, d = map(int, day.split("-"))
+    target = time.mktime((y, mo, d, h, mi, 0, 0, 0, -1))
+    if target <= time.time() and h < 6:
+        target += 86400          # «00:30» set in the evening means after midnight, not the past
+    return target, hhmm
+
+
+def wait_postponed(slot: str) -> None:
+    """One-off move for today: postpone.json {"YYYY-MM-DD": {"slot": "HH:MM"}}.
+    The scheduled task starts at the usual time and the session waits until the new time.
+    The file is re-read while waiting, so the time can be changed again (e.g. from the widget)."""
+    day, logged = time.strftime("%Y-%m-%d"), None
+    while True:
+        tgt = postponed_target(slot, day)
+        if not tgt or tgt[0] <= time.time():
+            return
+        if tgt[1] != logged:
+            log(tr("{0}: moved to {1}, waiting", slot, tgt[1]))
+            logged = tgt[1]
+        time.sleep(min(15, max(0.5, tgt[0] - time.time())))
 
 
 def postpone(slot: str, hhmm: str) -> None:
@@ -905,9 +996,35 @@ def postpone(slot: str, hhmm: str) -> None:
     print(tr("{0}: today at {1}", slot, hhmm))
 
 
+def skip_today(slot: str) -> None:
+    """Cancel a slot for today only: postpone.json {"YYYY-MM-DD": {"_skip": ["java"]}}."""
+    try:
+        data = json.loads(POSTPONE.read_text(encoding="utf-8"))
+    except Exception:
+        data = {}
+    today = time.strftime("%Y-%m-%d")
+    data = {d: v for d, v in data.items() if d >= today}  # drop past dates
+    skips = data.setdefault(today, {}).setdefault("_skip", [])
+    if slot not in skips:
+        skips.append(slot)
+    POSTPONE.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    print(f"{slot}: cancelled for today")
+
+
+def skipped_today(slot: str) -> bool:
+    try:
+        data = json.loads(POSTPONE.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    return slot in data.get(time.strftime("%Y-%m-%d"), {}).get("_skip", [])
+
+
 def main():
     if len(sys.argv) >= 4 and sys.argv[1] == "postpone":
         postpone(sys.argv[2], sys.argv[3])
+        return
+    if len(sys.argv) >= 3 and sys.argv[1] == "skip":
+        skip_today(sys.argv[2])
         return
     if len(sys.argv) >= 3 and sys.argv[1] == "ask":
         print(json.dumps(ask_claude("Test", 30, 40, 2, [(USER, " ".join(sys.argv[2:]))]),
@@ -917,7 +1034,13 @@ def main():
         print(__doc__)
         return
     minutes = int(sys.argv[sys.argv.index("--minutes") + 1]) if "--minutes" in sys.argv else None
+    if skipped_today(sys.argv[2]):
+        log(f"{sys.argv[2]}: cancelled for today, skipping the session")
+        return
     wait_postponed(sys.argv[2])
+    if skipped_today(sys.argv[2]):   # cancelled while waiting for a postponed start
+        log(f"{sys.argv[2]}: cancelled for today, skipping the session")
+        return
     if CONFIG["slots"][sys.argv[2]].get("jobhunter") and not ready_jobs(1):
         log(tr("{0}: no ready applications in the JobHunter queue — skipping the session", sys.argv[2]))
         return

@@ -6,3 +6,6 @@ postpone.json
 *.log
 __pycache__/
 active.json
+planner_pos.json
+config.before_*.json
+plans/
