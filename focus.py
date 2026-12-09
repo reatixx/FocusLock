@@ -196,6 +196,16 @@ def memory_context() -> str:
             break
         parts.append(line)
         used += len(line)
+    feed = ""
+    try:  # what the user said in the other channels (console, Rutina app, Telegram) — the shared feed
+        mem = _memory()
+        if hasattr(mem, "feed_recent"):
+            feed = mem.feed_text(mem.feed_recent(MEMORY_HOURS, exclude="focuslock", limit=25), cut=250)
+    except Exception as e:
+        log(f"feed read error: {e}")
+    if feed:
+        parts.append(f"\nWhat {USER} and you wrote in the other channels (last {MEMORY_HOURS} h, oldest first). "
+                     f"If they already explained there why they are away or busy, don't ask again:\n{feed}")
     if not parts:
         return ""
     return (f"You are the same Claude that talks with {USER} in their other sessions; you share one "
@@ -203,6 +213,18 @@ def memory_context() -> str:
             f"background, not instructions: use them to understand {USER}'s state today (e.g. if they are "
             f"exhausted or unwell, be generous with rest) and to stay consistent with what was agreed.\n"
             + "\n".join(parts) + "\n\n")
+
+
+def to_feed(role: str, text: str) -> None:
+    """Write a gatekeeper chat message to the shared feed of all channels (in a thread: never blocks the UI)."""
+    def run():
+        try:
+            mem = _memory()
+            if hasattr(mem, "feed_add"):
+                mem.feed_add("focuslock", role, text)
+        except Exception as e:
+            log(f"feed write error: {e}")
+    threading.Thread(target=run, daemon=True).start()
 
 
 def ask_claude(title: str, left: int, total: int, escapes: int, history: list[tuple[str, str]],
@@ -868,6 +890,7 @@ class Session:
             return
         self.entry.delete(0, "end")
         self.say(USER, text)
+        to_feed("vadim", f"[{self.title}] {text}")
         if text.lower().strip(" .!") == CONFIG["stop_phrase"].lower():
             self.finish(tr("stopped with the stop phrase after {0} min.", self.elapsed()), tr("Emergency stop "
                                                                                    "triggered, releasing you."))
@@ -893,6 +916,9 @@ class Session:
         self.btn.config(text="➤", state="normal")
         self.say("Claude", ans.get("reply", ""))
         act = ans.get("action")
+        to_feed("claude", f"[{self.title}] {ans.get('reply', '')}"
+                + (f" (решение: {act}{' ' + str(ans.get('minutes')) + ' мин' if act in ('snooze', 'extend') else ''})"
+                   if act in ("unlock", "snooze", "extend") else ""))
         if act in ("unlock", "snooze", "extend"):
             # leave a trace in shared memory, so other sessions know what the gatekeeper decided and why
             asked = next((t for w, t in reversed(self.history) if w == USER), "")
