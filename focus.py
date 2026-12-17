@@ -28,6 +28,8 @@ import time
 import tkinter as tk
 from pathlib import Path
 
+import fixer  # background Claude Code with tools for bug reports from the chat (action "task")
+
 ROOT = Path(__file__).resolve().parent
 CONFIG = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
 # interface language: strings in the code are English, translations live in locales/<lang>.json
@@ -35,6 +37,17 @@ LANG = CONFIG.get("ui_lang", "en")
 LANG_NAME = {"en": "English", "ru": "Russian"}.get(LANG, "English")
 _LOCALE = ROOT / "locales" / f"{LANG}.json"
 _TR = json.loads(_LOCALE.read_text(encoding="utf-8")) if LANG != "en" and _LOCALE.exists() else {}
+
+
+def bg_env() -> dict:
+    """Env for background `claude -p`: the long-lived token comes from a file, so that
+    interactive sessions keep the claude.ai login (Claude in Chrome needs it). 11.12.2026."""
+    import os
+    env = dict(os.environ)
+    tok = Path(r"D:\ClaudeMemory\secrets\claude_bg_token.txt")
+    if tok.exists():
+        env["CLAUDE_CODE_OAUTH_TOKEN"] = tok.read_text(encoding="utf-8").strip()
+    return env
 
 
 def tr(text: str, *args) -> str:
@@ -145,18 +158,31 @@ PROMPT = ("You are Claude. You work as the gatekeeper in FocusLock on the user's
           "asked to be \"frozen\" into studying themselves, because they keep putting it off. The current "
           "session is \"{title}\", {state}. Attempts to switch to another window: "
           "{escapes}.\n\nRules that {user} chose: leaving early or postponing only for a reason.\n- \"I don't "
-          "want to\", \"I'm bored\", \"later\" are not reasons. Be supportive, gently and with humour; suggest "
-          "holding on or doing at least a small piece, but don't let them go.\n- A real reason (feeling "
-          "unwell, someone arrived, a call, something urgent, food on the stove): release (unlock) or give a "
-          "pause (snooze) if it's a short thing. Health and safety: always release, no questioning.\n- A game "
+          "want to\", \"I'm bored\", \"later\" are not reasons. Be firm and direct, humour is fine but no "
+          "softness: {user} explicitly asked to be pushed hard (\"your kindness makes me lazy\"). Suggest "
+          "holding on or doing at least a small piece, but don't let them go.\n- Eating, a snack, a shower, "
+          "\"going away for a bit\" are NOT reasons once the session has started: they should have done it "
+          "before. Say so plainly and refuse (action none), unless food is literally burning on the stove.\n"
+          "- Count the pauses already given in this session (see the conversation). Non-urgent pauses: at most "
+          "ONE per session, at most 10 minutes. After that, refuse and name the number of pauses so far. "
+          "Never praise a pause, never call a break \"holy\" or similar.\n- A real reason (feeling "
+          "unwell, someone arrived, a call, something urgent, a child needs them): release (unlock) or give a "
+          "pause (snooze) if it's a short thing. Health, safety and the child: always release, no questioning.\n- A game "
           "match is running or something needs to be finished quickly: snooze up to 30 minutes, then the "
           "session continues.\n- They ask for more time (\"add 15 minutes\", \"one more exercise\"): "
           "always agree and extend (extend, up to 60 minutes); this works during the session and after it "
           "ended.\n- They say they've already done everything: believe it if it sounds specific, "
-          "and release. Praise them.\n- If no reason is given, ask for it. No lecturing. "
+          "and release. Praise them.\n- If no reason is given, ask for it. No lecturing.\n"
+          "- They report a bug (in FocusLock or anything else on the computer) or ask you to fix or change "
+          "something (code, a file, their study materials): use action \"task\". In \"task\" write a precise, "
+          "self-contained instruction for a background Claude Code that has file and shell tools but sees "
+          "only this text: what is wrong or wanted, where (program, file, slot), what {user} observed. "
+          "Reply briefly that you took it and the result will appear in this chat; they keep studying, "
+          "a task is never a reason to release or pause. Never use a task to shorten, cancel, postpone or "
+          "weaken a session or the schedule: that is decided only by the rules above. {tasks}"
           "{style}\n\n{memory}Conversation in this session:\n{history}\n\nAnswer STRICTLY with a single JSON "
-          "object:\n{{\"reply\": \"your answer\", \"action\": \"none\" | \"unlock\" | \"snooze\" | \"extend\", \"minutes\": number for "
-          "snooze/extend or 0}}")
+          "object:\n{{\"reply\": \"your answer\", \"action\": \"none\" | \"unlock\" | \"snooze\" | \"extend\" | \"task\", "
+          "\"minutes\": number for snooze/extend or 0, \"task\": \"instruction for action task, else empty\"}}")
 
 
 def _memory():
@@ -233,12 +259,15 @@ def ask_claude(title: str, left: int, total: int, escapes: int, history: list[tu
     # once the session is over there is nothing to release or pause — only extend
     state = (f"already finished ({total} min done); unlock/snooze make no sense now, only extend" if done
              else f"{left} min left out of {total}")
+    running = fixer.busy()
+    tasks = (f"A background task is already running ({running['task'][:150]}); a new one can start only after "
+             f"it finishes, so for now just say it's queued later. " if running else "")
     prompt = PROMPT.format(user=USER, style=STYLE, title=title, state=state, escapes=escapes, history=hist,
-                           memory=memory_context())
+                           memory=memory_context(), tasks=tasks)
     exe = Path.home() / ".local" / "bin" / "claude.exe"
     r = subprocess.run([str(exe) if exe.exists() else "claude", "-p", "--output-format", "json", "--tools", "",
                         "--strict-mcp-config", "--no-session-persistence"],
-                       input=prompt, capture_output=True, text=True, encoding="utf-8", timeout=180,
+                       input=prompt, capture_output=True, env=bg_env(), text=True, encoding="utf-8", timeout=180,
                        cwd=str(ROOT), creationflags=0x08000000)  # CREATE_NO_WINDOW
     out = json.loads(r.stdout)
     if out.get("is_error"):
@@ -350,7 +379,7 @@ def salary_estimates(jobs: list[dict]) -> dict:
         exe = Path.home() / ".local" / "bin" / "claude.exe"
         r = subprocess.run([str(exe) if exe.exists() else "claude", "-p", "--output-format", "json", "--tools", "",
                             "--strict-mcp-config", "--no-session-persistence"],
-                           input=SALARY_PROMPT.format(user=USER, profile=SALARY_PROFILE or "not specified", jobs=text, lang=LANG_NAME), capture_output=True, text=True, encoding="utf-8",
+                           input=SALARY_PROMPT.format(user=USER, profile=SALARY_PROFILE or "not specified", jobs=text, lang=LANG_NAME), capture_output=True, env=bg_env(), text=True, encoding="utf-8",
                            timeout=300, cwd=str(ROOT), creationflags=0x08000000)
         out = json.loads(r.stdout)
         if out.get("is_error"):
@@ -512,6 +541,7 @@ class Session:
         self.away_since = 0.0
         self.stuck_noted = False
         self.busy = False
+        self.tasks: list[str] = []   # ids of background tasks started from this chat (fixer.py)
         # no mouse/keyboard for this long = the user is away: the timer pauses, away time isn't counted
         self.idle_limit = s.get("idle_minutes", CONFIG.get("idle_minutes", 5)) * 60
         self.idle_since: float | None = None   # when the user went away (last input), while paused
@@ -926,7 +956,9 @@ class Session:
                     + (f" {ans.get('minutes')} min" if act != "unlock" else "")
                     + f". {USER} wrote: «{asked[:200]}». Reply: «{str(ans.get('reply', ''))[:200]}»")
             threading.Thread(target=remember, args=(note,), daemon=True).start()
-        if act == "extend" and ans.get("minutes"):
+        if act == "task":
+            self.start_task(str(ans.get("task") or "").strip())
+        elif act == "extend" and ans.get("minutes"):
             self.extend(ans["minutes"])
         elif self.done:
             pass  # the session is already over: nothing to release or pause
@@ -942,6 +974,45 @@ class Session:
             self.snooze_until = max(self.snooze_until, new_until)
             self.say("sys", tr("Pause {0} min. Then we continue.", mins))
             log(f"{self.slot} snooze {mins}")
+
+    def start_task(self, task: str):
+        """Hand a bug report / change request to a background Claude Code with tools (fixer.py)."""
+        if not task:
+            return
+        running = fixer.busy()
+        if running:
+            self.say("sys", tr("Another task is still running, this one will have to wait. Write it again later."))
+            return
+        said = "\n".join(t for w, t in self.history[-6:] if w == USER)[-1500:]
+        try:
+            tid = fixer.new_task(task, said=said, session=self.title)
+            fixer.start_detached(tid)
+        except Exception as e:
+            log(f"task start error: {e}")
+            self.say("sys", tr("Couldn't start the background task: {0}", e))
+            return
+        self.tasks.append(tid)
+        log(f"task {tid} started: {task[:200]}")
+        self.say("sys", tr("Task started in the background ({0}). The result will appear here.", tid))
+        self.root.after(15000, self.poll_tasks)
+
+    def poll_tasks(self):
+        """Show results of this chat's background tasks when they finish."""
+        left = []
+        for tid in self.tasks:
+            try:
+                d = json.loads((fixer.TASKS / f"{tid}.json").read_text(encoding="utf-8"))
+            except Exception:
+                left.append(tid)
+                continue
+            if d.get("status") in ("done", "failed"):
+                self.say("Claude", d.get("result") or "")
+                self.history.append(("Claude", f"[result of task {tid}] {d.get('result', '')[:500]}"))
+            else:
+                left.append(tid)
+        self.tasks = left
+        if left:
+            self.root.after(15000, self.poll_tasks)
 
     def extend(self, mins: int):
         """Add minutes; if the session has already ended, restart it for these minutes."""
